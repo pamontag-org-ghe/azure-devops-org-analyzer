@@ -157,12 +157,20 @@ class Analyzer:
 
         # Progress allocation:
         #   Fetching projects: 0-5%
-        #   Per-project data:  5-60%  (55% spread across N projects)
+        #   Org-level checks:  5-8%
+        #   Per-project data:  8-60%  (52% spread across N projects)
         #   Build reports:     60-75% (7 steps)
         #   AI insights:       75-95% (7 steps)
         #   Done:              100%
 
-        # 2. Fetch repos, pipelines per project
+        # 2a. Organization-level security checks
+        self._status("Checking audit logging …", 5)
+        audit_log_accessible = await self._fetcher.check_audit_log_accessible()
+
+        self._status("Fetching user entitlements …", 6)
+        user_entitlements = await self._fetcher.fetch_user_entitlements()
+
+        # 2b. Fetch repos, pipelines per project
         all_repos: list[AdoRepository] = []
         all_pipelines: list[AdoPipeline] = []
         all_commits: list[AdoCommit] = []
@@ -174,10 +182,11 @@ class Analyzer:
         commits_by_repo: dict[str, list[AdoCommit]] = {}
         default_branches: dict[str, str] = {}
         pushes_to_main: dict[str, int] = {}
+        service_endpoints_by_project: dict[str, list[dict[str, Any]]] = {}
 
         for i, project in enumerate(projects):
             pname = project.name
-            proj_pct = 5 + int((i / num_projects) * 55)
+            proj_pct = 8 + int((i / num_projects) * 52)
             self._status(
                 f"Analyzing project {i + 1}/{num_projects}: {pname} …",
                 proj_pct,
@@ -201,6 +210,11 @@ class Analyzer:
             self._status(f"  Fetching branch policies for {pname} …", proj_pct)
             policies = await self._fetcher.fetch_branch_policies(pname)
             all_policies[pname] = policies
+
+            # Service connections
+            endpoints = await self._fetcher.fetch_service_endpoints(pname)
+            if endpoints:
+                service_endpoints_by_project[pname] = endpoints
 
             # Per-repo analysis
             for repo in repos:
@@ -331,7 +345,13 @@ class Analyzer:
         for p in all_pipelines:
             pipelines_by_project.setdefault(p.project_name, []).append(p)
         security = build_security_report(
-            repo_stats_list, all_policies, pipelines_by_project, projects
+            repo_stats_list,
+            all_policies,
+            pipelines_by_project,
+            projects,
+            audit_log_accessible=audit_log_accessible,
+            user_entitlements=user_entitlements,
+            service_endpoints_by_project=service_endpoints_by_project,
         )
 
         self._status("Building branch hygiene report …", 70)

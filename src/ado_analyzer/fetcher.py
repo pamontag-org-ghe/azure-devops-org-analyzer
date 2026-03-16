@@ -438,7 +438,94 @@ class AzureDevOpsFetcher:
         except (httpx.HTTPStatusError, httpx.HTTPError):
             return []
 
-    # ── Push (for direct push detection) ──────────────────────────────────
+    # ── Organization-level security checks ────────────────────────────────
+
+    async def check_audit_log_accessible(self) -> bool | None:
+        """Check if the audit log is accessible (proxy for auditing being enabled).
+
+        Returns True if accessible, False if forbidden, None on other errors.
+        """
+        url = f"https://auditservice.dev.azure.com/{self.organization}/_apis/audit/auditlog"
+        params = {"api-version": "7.1-preview.1", "$top": "1"}
+        try:
+            client = await self._client_instance()
+            resp = await client.get(url, params=params)
+            return resp.status_code == 200
+        except (httpx.HTTPStatusError, httpx.HTTPError):
+            return None
+
+    async def fetch_user_entitlements(self) -> dict[str, Any]:
+        """Fetch user entitlements summary (user count, origins, license types).
+
+        Returns a dict with total, by_origin, by_license, guest_count.
+        """
+        url = f"https://vsaex.dev.azure.com/{self.organization}/_apis/userentitlements"
+        params = {"api-version": "7.1-preview.3", "$top": "500"}
+        result: dict[str, Any] = {
+            "total": 0,
+            "by_origin": {},
+            "by_license": {},
+            "guest_count": 0,
+            "users": [],
+        }
+        try:
+            client = await self._client_instance()
+            resp = await client.get(url, params=params)
+            if resp.status_code != 200:
+                return result
+            data = resp.json()
+            result["total"] = data.get("totalCount", 0)
+            for member in data.get("members", []):
+                user = member.get("user", {})
+                origin = user.get("origin", "unknown")
+                license_type = member.get("accessLevel", {}).get(
+                    "accountLicenseType", "unknown"
+                )
+                result["by_origin"][origin] = (
+                    result["by_origin"].get(origin, 0) + 1
+                )
+                result["by_license"][license_type] = (
+                    result["by_license"].get(license_type, 0) + 1
+                )
+                if origin == "msa" or user.get("subjectKind") == "user_guest":
+                    result["guest_count"] += 1
+                result["users"].append(
+                    {
+                        "name": user.get("displayName", ""),
+                        "origin": origin,
+                        "license": license_type,
+                    }
+                )
+        except (httpx.HTTPStatusError, httpx.HTTPError):
+            pass
+        return result
+
+    async def fetch_service_endpoints(
+        self, project: str
+    ) -> list[dict[str, Any]]:
+        """Fetch service connections/endpoints for a project."""
+        url = f"{self.base_url}/{project}/_apis/serviceendpoint/endpoints"
+        params = {"api-version": "7.1-preview.4"}
+        try:
+            resp = await self._get(url, params=params)
+            data = resp.json()
+            endpoints = []
+            for ep in data.get("value", []):
+                endpoints.append(
+                    {
+                        "name": ep.get("name", ""),
+                        "type": ep.get("type", ""),
+                        "is_shared": ep.get("isShared", False),
+                        "url": ep.get("url", ""),
+                        "project": project,
+                        "created_by": (ep.get("createdBy") or {}).get(
+                            "displayName", ""
+                        ),
+                    }
+                )
+            return endpoints
+        except (httpx.HTTPStatusError, httpx.HTTPError):
+            return []
 
     async def fetch_pushes(
         self,

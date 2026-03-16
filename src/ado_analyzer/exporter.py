@@ -305,12 +305,16 @@ def export_excel(
     )
 
     # 7. Branch Issues
+    # Build repo → project lookup from repo stats
+    repo_project_map = {r.repo_name: r.project_name for r in result.activity.repo_stats}
+
     branch_rows = []
     # Naming violations
     for v in result.branch_hygiene.naming_convention_violations:
+        repo = v.get("repo", "")
         branch_rows.append([
-            "",  # project not in violation dict
-            v.get("repo", ""),
+            repo_project_map.get(repo, ""),
+            repo,
             v.get("branch", ""),
             "",
             v.get("issue", ""),
@@ -319,7 +323,7 @@ def export_excel(
     # Direct main commits
     for repo_name in result.branch_hygiene.repos_with_direct_main_commits:
         branch_rows.append([
-            "",
+            repo_project_map.get(repo_name, ""),
             repo_name,
             "(default)",
             "",
@@ -329,7 +333,7 @@ def export_excel(
     # Repos without feature branches
     for repo_name in result.branch_hygiene.repos_without_feature_branches:
         branch_rows.append([
-            "",
+            repo_project_map.get(repo_name, ""),
             repo_name,
             "(all)",
             "",
@@ -338,9 +342,10 @@ def export_excel(
         ])
     # Non-default branches
     for sb in result.branch_hygiene.stale_branches:
+        repo = sb.get("repo", "")
         branch_rows.append([
-            "",
-            sb.get("repo", ""),
+            repo_project_map.get(repo, ""),
+            repo,
             sb.get("branch", ""),
             sb.get("creator", ""),
             "Non-default branch (review for staleness)",
@@ -364,7 +369,7 @@ def generate_html_report(
     ai_executive_summary: str,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
 ) -> Path:
-    """Generate an executive HTML report with AI-powered summary."""
+    """Generate an executive HTML report with sortable/scrollable tables."""
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filepath = output_dir / f"ado_report_{result.org_name}_{timestamp}.html"
@@ -383,24 +388,95 @@ def generate_html_report(
         sev = f.get("severity", "info")
         sev_counts[sev] = sev_counts.get(sev, 0) + 1
 
-    # Build security findings table rows
+    # Sort security findings: severity priority (critical>high>medium>low>info), then project
+    sev_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+    sorted_findings = sorted(
+        s.findings,
+        key=lambda x: (sev_order.get(x.get("severity", "info"), 5), x.get("project", "")),
+    )
+
     sec_rows_html = ""
-    for f in s.findings:
+    for f in sorted_findings:
         sev = f.get("severity", "info")
         sev_class = f"sev-{sev}"
-        sec_rows_html += f"""<tr class="{sev_class}">
-  <td>{f.get('project', '')}</td>
-  <td>{f.get('object', f.get('repo', ''))}</td>
-  <td>{f.get('object_category', 'Repository')}</td>
-  <td><span class="badge {sev_class}">{sev.upper()}</span></td>
-  <td>{f.get('finding', '')}</td>
-</tr>\n"""
+        rec = _html_escape(f.get("recommendation", ""))
+        sec_rows_html += (
+            f'<tr class="{sev_class}" data-severity="{sev_order.get(sev, 5)}">'
+            f'<td>{_html_escape(f.get("project", ""))}</td>'
+            f'<td>{_html_escape(f.get("object", f.get("repo", "")))}</td>'
+            f'<td>{_html_escape(f.get("object_category", "Repository"))}</td>'
+            f'<td><span class="badge {sev_class}">{sev.upper()}</span></td>'
+            f'<td>{_html_escape(f.get("finding", ""))}</td>'
+            f'<td class="rec-col">{rec}</td>'
+            f"</tr>\n"
+        )
 
-    # Build stale repos rows
+    # Stale repos rows (ALL, no limit)
     stale_rows_html = ""
-    for r in a.stale_repos[:20]:
-        age = f"{r.last_commit_age_days}d" if r.last_commit_age_days is not None else "N/A"
-        stale_rows_html += f"<tr><td>{r.repo_name}</td><td>{r.project_name}</td><td>{age}</td></tr>\n"
+    for r in a.stale_repos:
+        age = str(r.last_commit_age_days) if r.last_commit_age_days is not None else ""
+        age_display = f"{r.last_commit_age_days}d" if r.last_commit_age_days is not None else "N/A"
+        stale_rows_html += (
+            f"<tr><td>{r.repo_name}</td><td>{r.project_name}</td>"
+            f'<td data-sort="{age}">{age_display}</td>'
+            f"<td>{r.commit_count}</td></tr>\n"
+        )
+
+    # All repos rows
+    doc_storage_set = set(h.repos_as_doc_storage)
+    repos_rows_html = ""
+    for r in a.repo_stats:
+        if r.is_empty:
+            continue
+        age = str(r.last_commit_age_days) if r.last_commit_age_days is not None else ""
+        age_display = f"{r.last_commit_age_days}d" if r.last_commit_age_days is not None else "N/A"
+        repos_rows_html += (
+            f"<tr><td>{r.repo_name}</td><td>{r.project_name}</td>"
+            f"<td>{r.commit_count}</td><td>{r.total_pr_count}</td>"
+            f"<td>{r.open_pr_count}</td>"
+            f'<td data-sort="{age}">{age_display}</td>'
+            f'<td>{"✅" if r.has_readme else "❌"}</td>'
+            f'<td>{"✅" if r.has_gitignore else "❌"}</td>'
+            f'<td>{"⚠️" if r.repo_name in doc_storage_set else "—"}</td>'
+            f"</tr>\n"
+        )
+
+    # Pipeline rows
+    slowest_names = {pp["name"] for pp in p.slowest_pipelines}
+    pipeline_rows_html = ""
+    for pp in p.pipeline_details:
+        pipeline_rows_html += (
+            f"<tr><td>{pp['name']}</td>"
+            f"<td>{pp['total_runs']}</td><td>{pp['succeeded']}</td>"
+            f"<td>{pp['failed']}</td>"
+            f'<td data-sort="{pp["success_rate"]}">{pp["success_rate"]}%</td>'
+            f'<td data-sort="{pp["avg_duration_seconds"]}">{pp["avg_duration_seconds"]:.0f}s</td>'
+            f'<td>{"⚠️" if pp["name"] in slowest_names else "—"}</td>'
+            f"</tr>\n"
+        )
+
+    # Branch issues rows
+    repo_project_map = {r.repo_name: r.project_name for r in a.repo_stats}
+    branch_rows_html = ""
+    for v in b.naming_convention_violations:
+        repo = v.get("repo", "")
+        branch_rows_html += (
+            f"<tr><td>{repo_project_map.get(repo, '')}</td><td>{repo}</td>"
+            f"<td>{v.get('branch', '')}</td><td>Naming violation</td>"
+            f"<td>{v.get('suggestion', '')}</td></tr>\n"
+        )
+    for repo_name in b.repos_with_direct_main_commits:
+        branch_rows_html += (
+            f"<tr><td>{repo_project_map.get(repo_name, '')}</td><td>{repo_name}</td>"
+            f"<td>(default)</td><td>Direct commits to main</td>"
+            f"<td>Use feature branches and pull requests</td></tr>\n"
+        )
+    for repo_name in b.repos_without_feature_branches:
+        branch_rows_html += (
+            f"<tr><td>{repo_project_map.get(repo_name, '')}</td><td>{repo_name}</td>"
+            f"<td>(all)</td><td>No feature branches</td>"
+            f"<td>Adopt a branching strategy</td></tr>\n"
+        )
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -412,33 +488,40 @@ def generate_html_report(
   :root {{ --primary: #0078D4; --danger: #D13438; --warning: #FFB900; --success: #107C10; --info: #5B5FC7; }}
   * {{ margin: 0; padding: 0; box-sizing: border-box; }}
   body {{ font-family: 'Segoe UI', system-ui, sans-serif; color: #323130; background: #FAF9F8; line-height: 1.6; }}
-  .container {{ max-width: 1100px; margin: 0 auto; padding: 24px; }}
+  .container {{ max-width: 1200px; margin: 0 auto; padding: 24px; }}
   header {{ background: var(--primary); color: white; padding: 32px 0; margin-bottom: 32px; }}
   header h1 {{ font-size: 28px; font-weight: 600; }}
   header .subtitle {{ opacity: 0.85; margin-top: 4px; }}
-  .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 16px; margin-bottom: 32px; }}
+  .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; margin-bottom: 32px; }}
   .kpi {{ background: white; border-radius: 8px; padding: 20px; box-shadow: 0 1px 4px rgba(0,0,0,.08); text-align: center; }}
   .kpi .value {{ font-size: 32px; font-weight: 700; color: var(--primary); }}
   .kpi .label {{ font-size: 13px; color: #605E5C; margin-top: 4px; }}
   .section {{ background: white; border-radius: 8px; padding: 24px; margin-bottom: 24px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }}
   .section h2 {{ font-size: 20px; margin-bottom: 16px; color: var(--primary); border-bottom: 2px solid #E1DFDD; padding-bottom: 8px; }}
-  .section h3 {{ font-size: 16px; margin: 16px 0 8px; }}
-  table {{ width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 12px; }}
-  th {{ background: #F3F2F1; text-align: left; padding: 10px 12px; font-weight: 600; }}
-  td {{ padding: 8px 12px; border-bottom: 1px solid #E1DFDD; }}
+  .table-wrap {{ overflow-x: auto; max-height: 600px; overflow-y: auto; border: 1px solid #E1DFDD; border-radius: 4px; margin-top: 12px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  th {{ background: #F3F2F1; text-align: left; padding: 10px 12px; font-weight: 600; cursor: pointer;
+       position: sticky; top: 0; z-index: 1; user-select: none; white-space: nowrap; }}
+  th:hover {{ background: #E1DFDD; }}
+  th::after {{ content: ' ⇅'; opacity: 0.3; font-size: 11px; }}
+  th.sort-asc::after {{ content: ' ▲'; opacity: 1; }}
+  th.sort-desc::after {{ content: ' ▼'; opacity: 1; }}
+  td {{ padding: 8px 12px; border-bottom: 1px solid #EDEBE9; }}
   tr:hover {{ background: #F3F2F1; }}
-  .badge {{ padding: 2px 10px; border-radius: 12px; font-size: 12px; font-weight: 600; color: white; }}
+  .badge {{ padding: 2px 10px; border-radius: 12px; font-size: 11px; font-weight: 600; color: white; white-space: nowrap; }}
   .sev-critical .badge, .badge.sev-critical {{ background: #A4262C; }}
   .sev-high .badge, .badge.sev-high {{ background: var(--danger); }}
   .sev-medium .badge, .badge.sev-medium {{ background: var(--warning); color: #323130; }}
   .sev-low .badge, .badge.sev-low {{ background: var(--info); }}
   .sev-info .badge, .badge.sev-info {{ background: #8A8886; }}
   .ai-summary {{ background: #EFF6FC; border-left: 4px solid var(--primary); padding: 20px; border-radius: 0 8px 8px 0; white-space: pre-wrap; }}
-  .bar {{ height: 24px; border-radius: 4px; display: inline-block; }}
-  .bar-success {{ background: var(--success); }}
-  .bar-danger {{ background: var(--danger); }}
   .bar-container {{ background: #E1DFDD; border-radius: 4px; overflow: hidden; height: 24px; margin: 8px 0; }}
+  .bar {{ height: 24px; border-radius: 4px; }}
+  .bar-success {{ background: var(--success); }}
   .progress-label {{ font-size: 13px; color: #605E5C; }}
+  .rec-col {{ max-width: 350px; font-size: 12px; color: #605E5C; }}
+  .sev-summary {{ display: flex; gap: 16px; flex-wrap: wrap; margin: 8px 0 16px; }}
+  .sev-chip {{ padding: 4px 14px; border-radius: 16px; font-size: 13px; font-weight: 600; }}
   footer {{ text-align: center; color: #A19F9D; font-size: 12px; padding: 24px; }}
 </style>
 </head>
@@ -464,64 +547,117 @@ def generate_html_report(
 
   <div class="section">
     <h2>🤖 Executive AI Summary</h2>
-    <div class="ai-summary">{ai_executive_summary}</div>
+    <div class="ai-summary">{_html_escape(ai_executive_summary)}</div>
   </div>
 
   <div class="section">
-    <h2>🔒 Security Overview</h2>
-    <p><strong>{s.repos_with_branch_policies}</strong> repos with branch policies &nbsp;|&nbsp;
-       <strong>{s.repos_without_branch_policies}</strong> without &nbsp;|&nbsp;
-       <strong>{s.repos_requiring_reviewers}</strong> requiring reviewers &nbsp;|&nbsp;
-       <strong>{len(s.repos_with_direct_push_to_main)}</strong> with direct push to main</p>
-    <h3>Findings by Severity</h3>
-    <p>
-      🔴 Critical: <strong>{sev_counts.get('critical', 0)}</strong> &nbsp;
-      🟠 High: <strong>{sev_counts.get('high', 0)}</strong> &nbsp;
-      🟡 Medium: <strong>{sev_counts.get('medium', 0)}</strong> &nbsp;
-      🔵 Low: <strong>{sev_counts.get('low', 0)}</strong> &nbsp;
-      ⚪ Info: <strong>{sev_counts.get('info', 0)}</strong>
-    </p>
-    <table>
-      <thead><tr><th>Project</th><th>Object</th><th>Category</th><th>Severity</th><th>Finding</th></tr></thead>
+    <h2>🔒 Security Findings ({len(s.findings)})</h2>
+    <div class="sev-summary">
+      <span class="sev-chip" style="background:#A4262C;color:white">Critical: {sev_counts.get('critical', 0)}</span>
+      <span class="sev-chip" style="background:#D13438;color:white">High: {sev_counts.get('high', 0)}</span>
+      <span class="sev-chip" style="background:#FFB900;color:#323130">Medium: {sev_counts.get('medium', 0)}</span>
+      <span class="sev-chip" style="background:#5B5FC7;color:white">Low: {sev_counts.get('low', 0)}</span>
+      <span class="sev-chip" style="background:#8A8886;color:white">Info: {sev_counts.get('info', 0)}</span>
+    </div>
+    <div class="table-wrap">
+    <table class="sortable">
+      <thead><tr><th>Project</th><th>Object</th><th>Category</th><th>Severity</th><th>Finding</th><th>Recommendation</th></tr></thead>
       <tbody>{sec_rows_html}</tbody>
     </table>
-  </div>
-
-  <div class="section">
-    <h2>📊 Pipeline Health</h2>
-    <div class="bar-container">
-      <div class="bar bar-success" style="width:{p.success_rate}%"></div>
     </div>
-    <p class="progress-label">{p.success_rate}% success rate ({p.successful_runs} succeeded / {p.total_runs} total runs)</p>
-    <p>Average duration: <strong>{p.avg_duration_seconds:.0f}s</strong> &nbsp;|&nbsp; Failed runs: <strong>{p.failed_runs}</strong></p>
   </div>
 
   <div class="section">
-    <h2>📂 Repository Health</h2>
-    <p>README coverage: <strong>{d.readme_percentage}%</strong> ({d.repos_with_readme}/{d.total_repos}) &nbsp;|&nbsp;
-       Document storage misuse: <strong>{len(h.repos_as_doc_storage)}</strong> repos &nbsp;|&nbsp;
-       Empty repos: <strong>{len(h.empty_repos)}</strong></p>
+    <h2>📂 All Repositories ({h.total_repos})</h2>
+    <p>README: <strong>{d.repos_with_readme}/{d.total_repos}</strong> ({d.readme_percentage}%) &nbsp;|&nbsp;
+       Doc storage: <strong>{len(h.repos_as_doc_storage)}</strong> &nbsp;|&nbsp;
+       Empty: <strong>{len(h.empty_repos)}</strong></p>
+    <div class="table-wrap">
+    <table class="sortable">
+      <thead><tr><th>Repo</th><th>Project</th><th>Commits</th><th>PRs</th><th>Open PRs</th><th>Last Commit</th><th>README</th><th>.gitignore</th><th>Doc Storage</th></tr></thead>
+      <tbody>{repos_rows_html}</tbody>
+    </table>
+    </div>
   </div>
 
   <div class="section">
-    <h2>⚠️ Stale Repositories ({len(a.stale_repos)} repos with no commits in 90+ days)</h2>
-    <table>
-      <thead><tr><th>Repository</th><th>Project</th><th>Last Commit Age</th></tr></thead>
+    <h2>⚠️ Stale Repositories ({len(a.stale_repos)})</h2>
+    <div class="table-wrap">
+    <table class="sortable">
+      <thead><tr><th>Repository</th><th>Project</th><th>Last Commit Age</th><th>Commits</th></tr></thead>
       <tbody>{stale_rows_html}</tbody>
     </table>
+    </div>
   </div>
 
   <div class="section">
-    <h2>🌿 Branch Hygiene</h2>
-    <p>Total branches: <strong>{b.total_branches}</strong> &nbsp;|&nbsp;
-       Direct main commits: <strong>{len(b.repos_with_direct_main_commits)}</strong> repos &nbsp;|&nbsp;
+    <h2>🔄 Pipelines ({p.total_pipelines})</h2>
+    <div class="bar-container"><div class="bar bar-success" style="width:{p.success_rate}%"></div></div>
+    <p class="progress-label">{p.success_rate}% success rate ({p.successful_runs}/{p.total_runs} runs) &nbsp;|&nbsp; Avg: {p.avg_duration_seconds:.0f}s</p>
+    <div class="table-wrap">
+    <table class="sortable">
+      <thead><tr><th>Pipeline</th><th>Runs</th><th>Succeeded</th><th>Failed</th><th>Success %</th><th>Avg Duration</th><th>Slow?</th></tr></thead>
+      <tbody>{pipeline_rows_html}</tbody>
+    </table>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>🌿 Branch Issues</h2>
+    <p>Direct main commits: <strong>{len(b.repos_with_direct_main_commits)}</strong> repos &nbsp;|&nbsp;
+       No feature branches: <strong>{len(b.repos_without_feature_branches)}</strong> &nbsp;|&nbsp;
        Naming violations: <strong>{len(b.naming_convention_violations)}</strong></p>
+    <div class="table-wrap">
+    <table class="sortable">
+      <thead><tr><th>Project</th><th>Repository</th><th>Branch</th><th>Issue</th><th>Recommendation</th></tr></thead>
+      <tbody>{branch_rows_html}</tbody>
+    </table>
+    </div>
   </div>
 
 </div>
-<footer>Generated by Azure DevOps Organization Analyzer • {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</footer>
+<footer>Generated by Azure DevOps Organization Analyzer &bull; {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</footer>
+
+<script>
+// Sortable tables: click any header to sort asc/desc
+document.querySelectorAll('table.sortable').forEach(table => {{
+  const headers = table.querySelectorAll('th');
+  headers.forEach((th, colIdx) => {{
+    th.addEventListener('click', () => {{
+      const tbody = table.querySelector('tbody');
+      const rows = Array.from(tbody.querySelectorAll('tr'));
+      const isAsc = th.classList.contains('sort-asc');
+      // Reset all headers in this table
+      headers.forEach(h => h.classList.remove('sort-asc', 'sort-desc'));
+      th.classList.add(isAsc ? 'sort-desc' : 'sort-asc');
+      const dir = isAsc ? -1 : 1;
+      rows.sort((a, b) => {{
+        const cellA = a.children[colIdx];
+        const cellB = b.children[colIdx];
+        let valA = cellA?.getAttribute('data-sort') ?? cellA?.textContent?.trim() ?? '';
+        let valB = cellB?.getAttribute('data-sort') ?? cellB?.textContent?.trim() ?? '';
+        // Try numeric comparison
+        const numA = parseFloat(valA), numB = parseFloat(valB);
+        if (!isNaN(numA) && !isNaN(numB)) return (numA - numB) * dir;
+        return valA.localeCompare(valB, undefined, {{numeric: true, sensitivity: 'base'}}) * dir;
+      }});
+      rows.forEach(r => tbody.appendChild(r));
+    }});
+  }});
+}});
+</script>
 </body>
 </html>"""
 
     filepath.write_text(html, encoding="utf-8")
     return filepath
+
+
+def _html_escape(text: str) -> str:
+    """Escape HTML special characters."""
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )

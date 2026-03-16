@@ -50,11 +50,17 @@ def build_security_report(
     all_policies: dict[str, list[AdoBranchPolicy]],
     pipelines_by_project: dict[str, list[AdoPipeline]] | None = None,
     projects: list[AdoProject] | None = None,
+    *,
+    audit_log_accessible: bool | None = None,
+    user_entitlements: dict[str, Any] | None = None,
+    service_endpoints_by_project: dict[str, list[dict[str, Any]]] | None = None,
 ) -> SecurityReport:
-    """Build security report from repo stats, branch policies, and pipelines."""
+    """Build security report from repo stats, branch policies, pipelines, and org data."""
     non_empty = [r for r in repo_stats if not r.is_empty]
     pipelines_by_project = pipelines_by_project or {}
     projects = projects or []
+    user_entitlements = user_entitlements or {}
+    service_endpoints_by_project = service_endpoints_by_project or {}
 
     repos_with_policies = 0
     repos_without_policies = 0
@@ -269,53 +275,135 @@ def build_security_report(
                 )
             )
 
-    # ── Organization-level best practice reminders ────────────────────────
+    # ── Organization-level REAL checks ──────────────────────────────────────
 
-    findings.append(
-        _finding(
-            "(Organization)",
-            "Azure DevOps Org",
-            "Organization",
-            "info",
-            "Ensure audit logging is enabled at organization level",
-            "Enable audit streaming to Azure Monitor/SIEM. Review audit logs regularly for suspicious activity. "
-            "See: https://learn.microsoft.com/en-us/azure/devops/organizations/audit/azure-devops-auditing",
+    # 1. Audit logging check (real API probe)
+    if audit_log_accessible is True:
+        findings.append(
+            _finding(
+                "(Organization)",
+                "Audit Logging",
+                "Organization",
+                "info",
+                "Audit logging is enabled and accessible ✓",
+                "Continue to review audit logs regularly. Consider streaming to Azure Monitor or a SIEM.",
+            )
         )
-    )
-    findings.append(
-        _finding(
-            "(Organization)",
-            "Azure DevOps Org",
-            "Organization",
-            "info",
-            "Review Personal Access Token (PAT) policies",
-            "Restrict PAT creation scope, enforce max 90-day expiration, require approval for broad-scope PATs. "
-            "See: https://learn.microsoft.com/en-us/azure/devops/organizations/accounts/manage-pats-with-policies-for-administrators",
+    elif audit_log_accessible is False:
+        findings.append(
+            _finding(
+                "(Organization)",
+                "Audit Logging",
+                "Organization",
+                "high",
+                "Audit logging is NOT accessible — may be disabled or PAT lacks scope",
+                "Enable audit logging in Organization Settings > Policies. Ensure PATs have the AuditLog scope. "
+                "See: https://learn.microsoft.com/en-us/azure/devops/organizations/audit/azure-devops-auditing",
+            )
         )
-    )
-    findings.append(
-        _finding(
-            "(Organization)",
-            "Azure DevOps Org",
-            "Organization",
-            "info",
-            "Verify conditional access and MFA enforcement",
-            "Enforce multi-factor authentication via Azure AD/Entra ID Conditional Access for all users, especially admins. "
-            "See: https://learn.microsoft.com/en-us/azure/devops/organizations/accounts/change-application-access-policies",
+    else:
+        findings.append(
+            _finding(
+                "(Organization)",
+                "Audit Logging",
+                "Organization",
+                "medium",
+                "Could not determine audit logging status (API unreachable)",
+                "Manually verify that audit logging is enabled in Organization Settings > Policies.",
+            )
         )
-    )
-    findings.append(
-        _finding(
-            "(Organization)",
-            "Azure DevOps Org",
-            "Organization",
-            "info",
-            "Review service connection security",
-            "Use Managed Identities where possible. Restrict service connections to specific pipelines. "
-            "Rotate credentials regularly. Audit unused service connections. "
-            "See: https://learn.microsoft.com/en-us/azure/devops/pipelines/library/service-endpoints",
+
+    # 2. User entitlements — guest users, license anomalies
+    total_users = user_entitlements.get("total", 0)
+    guest_count = user_entitlements.get("guest_count", 0)
+    by_origin = user_entitlements.get("by_origin", {})
+    by_license = user_entitlements.get("by_license", {})
+
+    if total_users > 0:
+        findings.append(
+            _finding(
+                "(Organization)",
+                "User Management",
+                "Organization",
+                "info",
+                f"Organization has {total_users} users. "
+                f"Origins: {', '.join(f'{k}={v}' for k, v in by_origin.items())}. "
+                f"Licenses: {', '.join(f'{k}={v}' for k, v in by_license.items())}.",
+                "Review user list regularly. Remove inactive users and revoke unnecessary access.",
+            )
         )
-    )
+
+        if guest_count > 0:
+            findings.append(
+                _finding(
+                    "(Organization)",
+                    "Guest Users",
+                    "Organization",
+                    "medium",
+                    f"Found {guest_count} guest/MSA users in the organization",
+                    "Review guest user access. Ensure external users have appropriate permissions and are monitored. "
+                    "Consider using Azure AD B2B with conditional access policies.",
+                )
+            )
+
+        # Check for users with no license (may indicate orphaned accounts)
+        no_license = by_license.get("none", 0)
+        if no_license > 0:
+            findings.append(
+                _finding(
+                    "(Organization)",
+                    "User Licensing",
+                    "Organization",
+                    "low",
+                    f"{no_license} users have no license assigned (stakeholder-level or orphaned)",
+                    "Review users with no license. Remove accounts that are no longer needed.",
+                )
+            )
+
+    # 3. Service connection checks (real per-project data)
+    total_endpoints = 0
+    shared_endpoints = 0
+    for project_name, endpoints in service_endpoints_by_project.items():
+        total_endpoints += len(endpoints)
+        for ep in endpoints:
+            if ep.get("is_shared"):
+                shared_endpoints += 1
+                findings.append(
+                    _finding(
+                        project_name,
+                        ep.get("name", "Unknown"),
+                        "Service Connection",
+                        "medium",
+                        f"Service connection '{ep.get('name', '')}' (type: {ep.get('type', '')}) is shared across projects",
+                        "Review if sharing is necessary. Restrict service connections to specific pipelines. "
+                        "Use Managed Identities where possible.",
+                    )
+                )
+
+    if total_endpoints > 0:
+        findings.append(
+            _finding(
+                "(Organization)",
+                "Service Connections",
+                "Organization",
+                "info",
+                f"Found {total_endpoints} service connections across all projects "
+                f"({shared_endpoints} shared across projects)",
+                "Review all service connections regularly. Rotate credentials. Remove unused connections. "
+                "See: https://learn.microsoft.com/en-us/azure/devops/pipelines/library/service-endpoints",
+            )
+        )
+    elif total_users > 0:
+        findings.append(
+            _finding(
+                "(Organization)",
+                "Service Connections",
+                "Organization",
+                "info",
+                "No service connections found in any project",
+                "This may be expected for early-stage orgs. Set up service connections when pipelines need to deploy.",
+            )
+        )
 
     return SecurityReport(
         repos_with_branch_policies=repos_with_policies,
